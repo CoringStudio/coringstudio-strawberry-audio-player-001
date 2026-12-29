@@ -144,6 +144,20 @@ jobs:
           persist-credentials: false
           submodules: recursive
 
+      # Strawberry 1.2.31 needs Boost headers, which were removed from the parts bundle on 2026-10-04.
+      - name: Add Boost headers
+        shell: bash
+        working-directory: ${{runner.temp}}
+        run: |
+          curl -f -L --retry 3 -o boost.tar.gz https://archives.boost.io/release/1.92.0/source/boost_1_92_0.tar.gz
+          tar -xzf boost.tar.gz boost_1_92_0/boost
+          mv boost_1_92_0/boost ${{env.prefix_path_unix}}/include/boost
+
+      # The parts bundle is always the newest one, so use the installer file list that goes with it.
+      - name: Use current installer file list
+        shell: bash
+        run: git show origin/master:dist/windows/strawberry.nsi.in > dist/windows/strawberry.nsi.in
+
       - name: Create Build Environment
         shell: cmd
         run: cmake -E make_directory build
@@ -177,6 +191,7 @@ jobs:
           -DENABLE_WIN32_CONSOLE=${{env.enable_win32_console}}
           -DPKG_CONFIG_EXECUTABLE="${{env.prefix_path_forwardslash}}/bin/pkg-config.exe"
           -DICU_ROOT="${{env.prefix_path_forwardslash}}"
+          -DBoost_INCLUDE_DIR="${{env.prefix_path_forwardslash}}/include"
           -DENABLE_GIO=OFF
           -DENABLE_AUDIOCD=OFF
           -DENABLE_MTP=OFF
