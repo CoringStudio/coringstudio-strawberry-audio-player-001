@@ -144,6 +144,22 @@ jobs:
           persist-credentials: false
           submodules: recursive
 
+      # My own changes to Strawberry, kept as patch files in this project.
+      - name: Get my changes
+        uses: actions/checkout@v7
+        with:
+          path: my-changes
+          persist-credentials: false
+
+      - name: Apply my changes
+        shell: bash
+        run: |
+          for p in my-changes/patches/*.patch; do
+            echo "Applying $p"
+            git apply --verbose "$p"
+          done
+          git diff --stat
+
       # Strawberry 1.2.31 needs Boost headers, which were removed from the parts bundle on 2026-10-04.
       - name: Add Boost headers
         shell: bash

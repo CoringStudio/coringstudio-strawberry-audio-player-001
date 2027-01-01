@@ -1,0 +1,638 @@
+diff --git a/src/collection/collectionfilter.cpp b/src/collection/collectionfilter.cpp
+index 4e5ebc0..49dbc66 100644
+--- a/src/collection/collectionfilter.cpp
++++ b/src/collection/collectionfilter.cpp
+@@ -63,6 +63,18 @@ bool CollectionFilter::filterAcceptsRow(const int source_row, const QModelIndex
+ 
+ }
+ 
++bool CollectionFilter::lessThan(const QModelIndex &source_left, const QModelIndex &source_right) const {
++
++  CollectionModel *model = qobject_cast<CollectionModel*>(sourceModel());
++  if (model && source_left.isValid() && source_right.isValid()) {
++    const int time_order = model->CompareItemsByTime(model->IndexToItem(source_left), model->IndexToItem(source_right));
++    if (time_order != 0) return time_order < 0;
++  }
++
++  return QSortFilterProxyModel::lessThan(source_left, source_right);
++
++}
++
+ void CollectionFilter::SetFilterString(const QString &filter_string) {
+ 
+   filter_string_ = filter_string;
+diff --git a/src/collection/collectionfilter.h b/src/collection/collectionfilter.h
+index 75482b2..0d934f8 100644
+--- a/src/collection/collectionfilter.h
++++ b/src/collection/collectionfilter.h
+@@ -44,6 +44,7 @@ class CollectionFilter : public QSortFilterProxyModel {
+ 
+  protected:
+   bool filterAcceptsRow(const int source_row, const QModelIndex &source_parent) const override;
++  bool lessThan(const QModelIndex &source_left, const QModelIndex &source_right) const override;
+   QMimeData *mimeData(const QModelIndexList &indexes) const override;
+ 
+  private:
+diff --git a/src/collection/collectionfilterwidget.cpp b/src/collection/collectionfilterwidget.cpp
+index b935b68..5077191 100644
+--- a/src/collection/collectionfilterwidget.cpp
++++ b/src/collection/collectionfilterwidget.cpp
+@@ -21,6 +21,7 @@
+ 
+ #include "config.h"
+ 
++#include <algorithm>
+ #include <utility>
+ 
+ #include <QApplication>
+@@ -40,6 +41,8 @@
+ #include <QList>
+ #include <QTimer>
+ #include <QMenu>
++#include <QComboBox>
++#include <QSignalBlocker>
+ #include <QSettings>
+ #include <QToolButton>
+ #include <QKeyEvent>
+@@ -48,6 +51,7 @@
+ #include "core/logging.h"
+ #include "core/settings.h"
+ #include "collectionfilteroptions.h"
++#include "collectionbackend.h"
+ #include "collectionmodel.h"
+ #include "collectionfilter.h"
+ #include "filterparser/filterparser.h"
+@@ -91,6 +95,15 @@ CollectionFilterWidget::CollectionFilterWidget(QWidget *parent)
+   timer_filter_delay_->setInterval(kFilterDelay);
+   timer_filter_delay_->setSingleShot(true);
+ 
++  // Only shown for the local collection, see Init()
++  ui_->sort_by->addItem(tr("Sort: A to Z"), static_cast<int>(CollectionModel::SortBy::Name));
++  ui_->sort_by->addItem(tr("Sort: Newest first"), static_cast<int>(CollectionModel::SortBy::DateAdded));
++  ui_->sort_by->addItem(tr("Sort: Last played"), static_cast<int>(CollectionModel::SortBy::LastPlayed));
++  ui_->sort_by->setItemData(1, tr("Date added or last modified, newest first"), Qt::ToolTipRole);
++  ui_->sort_by->setItemData(2, tr("Most recently played first"), Qt::ToolTipRole);
++  ui_->sort_by->hide();
++  QObject::connect(ui_->sort_by, &QComboBox::activated, this, &CollectionFilterWidget::SortByActivated);
++
+   // Icons
+   ui_->options->setIcon(IconLoader::Load(u"configure"_s));
+ 
+@@ -194,10 +207,20 @@ void CollectionFilterWidget::Init(CollectionModel *model, CollectionFilter *filt
+     QObject::connect(action, &QAction::triggered, this, [this, filter_min_rate]() { model_->SetFilterMinRating(filter_min_rate); } );
+   }
+ 
++  // Streaming services don't have useful file dates or play history
++  const bool sort_by_enabled = model_->backend()->source() == Song::Source::Collection;
++  ui_->sort_by->setVisible(sort_by_enabled);
++
+   // Load settings
+   if (!settings_group_.isEmpty()) {
+     Settings s;
+     s.beginGroup(settings_group_);
++    if (sort_by_enabled) {
++      const int index = std::max(0, ui_->sort_by->findData(s.value(sort_by_key(), static_cast<int>(CollectionModel::SortBy::Name)).toInt()));
++      const QSignalBlocker blocker(ui_->sort_by);
++      ui_->sort_by->setCurrentIndex(index);
++      model_->SetSortBy(static_cast<CollectionModel::SortBy>(ui_->sort_by->itemData(index).toInt()));
++    }
+     int version = 0;
+     if (s.contains(group_by_version())) version = s.value(group_by_version(), 0).toInt();
+     if (version == 1) {
+@@ -277,6 +300,31 @@ QString CollectionFilterWidget::separate_albums_by_grouping_key() const {
+ 
+ }
+ 
++QString CollectionFilterWidget::sort_by_key() const {
++
++  if (settings_prefix_.isEmpty()) {
++    return u"sort_by"_s;
++  }
++
++  return QStringLiteral("%1_sort_by").arg(settings_prefix_);
++
++}
++
++void CollectionFilterWidget::SortByActivated(const int index) {
++
++  const int sort_by = ui_->sort_by->itemData(index).toInt();
++
++  if (!settings_group_.isEmpty()) {
++    Settings s;
++    s.beginGroup(settings_group_);
++    s.setValue(sort_by_key(), sort_by);
++    s.endGroup();
++  }
++
++  if (model_) model_->SetSortBy(static_cast<CollectionModel::SortBy>(sort_by));
++
++}
++
+ void CollectionFilterWidget::UpdateGroupByActions() {
+ 
+   if (group_by_group_) {
+diff --git a/src/collection/collectionfilterwidget.h b/src/collection/collectionfilterwidget.h
+index 84f6b93..2652482 100644
+--- a/src/collection/collectionfilterwidget.h
++++ b/src/collection/collectionfilterwidget.h
+@@ -78,6 +78,7 @@ class CollectionFilterWidget : public QWidget {
+   QString group_by_key() const;
+   QString group_by_key(const int number) const;
+   QString separate_albums_by_grouping_key() const;
++  QString sort_by_key() const;
+ 
+   void ReloadSettings();
+ 
+@@ -100,6 +101,7 @@ class CollectionFilterWidget : public QWidget {
+  private Q_SLOTS:
+   void GroupingChanged(const CollectionModel::Grouping g, const bool separate_albums_by_grouping);
+   void GroupByClicked(QAction *action);
++  void SortByActivated(const int index);
+   void SaveGroupBy();
+   void ShowGroupingManager();
+ 
+diff --git a/src/collection/collectionfilterwidget.ui b/src/collection/collectionfilterwidget.ui
+index 19954e8..34f239a 100644
+--- a/src/collection/collectionfilterwidget.ui
++++ b/src/collection/collectionfilterwidget.ui
+@@ -13,7 +13,7 @@
+   <property name="windowTitle">
+    <string>Collection Filter</string>
+   </property>
+-  <layout class="QHBoxLayout" name="horizontalLayout">
++  <layout class="QVBoxLayout" name="verticalLayout">
+    <property name="spacing">
+     <number>0</number>
+    </property>
+@@ -30,28 +30,57 @@
+     <number>0</number>
+    </property>
+    <item>
+-    <widget class="SearchField" name="search_field" native="true">
+-     <property name="placeholderText" stdset="0">
+-      <string>Enter search terms here</string>
+-     </property>
+-    </widget>
++    <layout class="QHBoxLayout" name="horizontalLayout">
++      <property name="spacing">
++       <number>0</number>
++      </property>
++      <property name="leftMargin">
++       <number>0</number>
++      </property>
++      <property name="topMargin">
++       <number>0</number>
++      </property>
++      <property name="rightMargin">
++       <number>0</number>
++      </property>
++      <property name="bottomMargin">
++       <number>0</number>
++      </property>
++      <item>
++       <widget class="SearchField" name="search_field" native="true">
++        <property name="placeholderText" stdset="0">
++         <string>Enter search terms here</string>
++        </property>
++       </widget>
++      </item>
++      <item>
++       <widget class="QToolButton" name="options">
++        <property name="accessibleName">
++         <string>MenuPopupToolButton</string>
++        </property>
++        <property name="iconSize">
++         <size>
++          <width>16</width>
++          <height>16</height>
++         </size>
++        </property>
++        <property name="popupMode">
++         <enum>QToolButton::MenuButtonPopup</enum>
++        </property>
++        <property name="autoRaise">
++         <bool>true</bool>
++        </property>
++       </widget>
++      </item>
++     </layout>
+    </item>
+    <item>
+-    <widget class="QToolButton" name="options">
+-     <property name="accessibleName">
+-      <string>MenuPopupToolButton</string>
++    <widget class="QComboBox" name="sort_by">
++     <property name="toolTip">
++      <string>Sort the collection</string>
+      </property>
+-     <property name="iconSize">
+-      <size>
+-       <width>16</width>
+-       <height>16</height>
+-      </size>
+-     </property>
+-     <property name="popupMode">
+-      <enum>QToolButton::MenuButtonPopup</enum>
+-     </property>
+-     <property name="autoRaise">
+-      <bool>true</bool>
++     <property name="accessibleName">
++      <string>Sort the collection</string>
+      </property>
+     </widget>
+    </item>
+diff --git a/src/collection/collectionitem.cpp b/src/collection/collectionitem.cpp
+index 20987b7..dfcfaec 100644
+--- a/src/collection/collectionitem.cpp
++++ b/src/collection/collectionitem.cpp
+@@ -23,10 +23,12 @@ CollectionItem::CollectionItem(SimpleTreeModel<CollectionItem> *_model)
+     : SimpleTreeItem<CollectionItem>(_model),
+       type(Type::Root),
+       container_level(-1),
+-      compilation_artist_node_(nullptr) {}
++      compilation_artist_node_(nullptr),
++      sort_time(0) {}
+ 
+ CollectionItem::CollectionItem(const Type _type, CollectionItem *_parent)
+     : SimpleTreeItem<CollectionItem>(_parent),
+       type(_type),
+       container_level(-1),
+-      compilation_artist_node_(nullptr) {}
++      compilation_artist_node_(nullptr),
++      sort_time(0) {}
+diff --git a/src/collection/collectionitem.h b/src/collection/collectionitem.h
+index 17d5a4f..b69080a 100644
+--- a/src/collection/collectionitem.h
++++ b/src/collection/collectionitem.h
+@@ -41,6 +41,7 @@ class CollectionItem : public SimpleTreeItem<CollectionItem> {
+   Song metadata;
+   CollectionItem *compilation_artist_node_;
+   QString divider_key;
++  qint64 sort_time;  // Newest time of this song, or of any song below this container. Only used when sorting by time.
+ 
+  private:
+   Q_DISABLE_COPY(CollectionItem)
+diff --git a/src/collection/collectionmodel.cpp b/src/collection/collectionmodel.cpp
+index 40ea27e..fc2ee27 100644
+--- a/src/collection/collectionmodel.cpp
++++ b/src/collection/collectionmodel.cpp
+@@ -261,6 +261,15 @@ void CollectionModel::SetGroupBy(const Grouping g, const std::optional<bool> sep
+ 
+ }
+ 
++void CollectionModel::SetSortBy(const SortBy sort_by) {
++
++  if (options_current_.sort_by != sort_by) {
++    options_current_.sort_by = sort_by;
++    ScheduleReset();
++  }
++
++}
++
+ void CollectionModel::SetFilterMode(const CollectionFilterOptions::FilterMode filter_mode) {
+ 
+   if (options_current_.filter_options.filter_mode() != filter_mode) {
+@@ -725,6 +734,8 @@ void CollectionModel::AddSongsInternal(const SongList &songs) {
+     if (!bulk_mode_) endInsertRows();
+   }
+ 
++  UpdateSortTimes(QSet<CollectionItem*>(insertion_order.cbegin(), insertion_order.cend()));
++
+ }
+ 
+ void CollectionModel::UpdateSongsInternal(const SongList &songs) {
+@@ -732,6 +743,7 @@ void CollectionModel::UpdateSongsInternal(const SongList &songs) {
+   if (loading_) return;
+ 
+   QList<CollectionItem*> album_parents;
++  QSet<CollectionItem*> sort_time_parents;
+ 
+   for (const Song &new_song : songs) {
+     if (!song_nodes_.contains(new_song.id())) {
+@@ -742,7 +754,10 @@ void CollectionModel::UpdateSongsInternal(const SongList &songs) {
+     const Song &old_song = item->metadata;
+     const bool song_title_data_changed = IsSongTitleDataChanged(old_song, new_song);
+     const bool art_changed = !old_song.IsArtEqual(new_song);
++    const qint64 old_sort_time = item->sort_time;
+     SetSongItemData(item, new_song);
++    const bool sort_time_changed = item->sort_time != old_sort_time;
++    if (sort_time_changed) sort_time_parents << item->parent;
+     if (art_changed) {
+       for (CollectionItem *parent = item->parent; parent != root_; parent = parent->parent) {
+         if (IsAlbumGroupBy(options_active_.group_by[parent->container_level])) {
+@@ -750,7 +765,7 @@ void CollectionModel::UpdateSongsInternal(const SongList &songs) {
+         }
+       }
+     }
+-    if (song_title_data_changed) {
++    if (song_title_data_changed || sort_time_changed) {
+       qLog(Debug) << "Song metadata and title for" << new_song.id() << new_song.PrettyTitleWithArtist() << "changed, informing model";
+       const QModelIndex idx = ItemToIndex(item);
+       if (!idx.isValid()) continue;
+@@ -769,6 +784,8 @@ void CollectionModel::UpdateSongsInternal(const SongList &songs) {
+     }
+   }
+ 
++  UpdateSortTimes(sort_time_parents);
++
+ }
+ 
+ void CollectionModel::RemoveSongsInternal(const SongList &songs) {
+@@ -794,6 +811,7 @@ void CollectionModel::RemoveSongsInternal(const SongList &songs) {
+ 
+   // Now delete empty parents
+   QSet<QString> divider_keys;
++  QSet<CollectionItem*> remaining_parents;
+   while (!parents.isEmpty()) {
+     // Same grouping trick as above: collect empty parents by their parent so we can drop them in contiguous-row batches per grandparent.
+     QHash<CollectionItem*, QList<CollectionItem*>> empty_by_grandparent;
+@@ -802,7 +820,12 @@ void CollectionModel::RemoveSongsInternal(const SongList &songs) {
+     const QSet<CollectionItem*> parents_copy = parents;
+     for (CollectionItem *node : parents_copy) {
+       parents.remove(node);
+-      if (node->children.count() != 0) continue;
++      if (node->children.count() != 0) {
++        remaining_parents << node;
++        continue;
++      }
++      // It might have been non-empty in an earlier round
++      remaining_parents.remove(node);
+ 
+       // Consider its parent for the next round
+       if (node->parent != root_) parents << node->parent;
+@@ -848,6 +871,8 @@ void CollectionModel::RemoveSongsInternal(const SongList &songs) {
+     RemoveSiblingNodes(root_, dead_dividers);
+   }
+ 
++  UpdateSortTimes(remaining_parents);
++
+ }
+ 
+ void CollectionModel::RemoveSiblingNodes(CollectionItem *parent, QList<CollectionItem*> nodes) {
+@@ -885,7 +910,8 @@ void CollectionModel::RemoveSiblingNodes(CollectionItem *parent, QList<Collectio
+ CollectionItem *CollectionModel::CreateContainerItem(const GroupBy group_by, const int container_level, const QString &container_key, const Song &song, CollectionItem *parent) {
+ 
+   QString divider_key;
+-  if (options_active_.show_dividers && container_level == 0) {
++  // The dividers are letters, years etc., which makes no sense when the items are sorted by time.
++  if (options_active_.show_dividers && options_active_.sort_by == SortBy::Name && container_level == 0) {
+     divider_key = DividerKey(group_by, song, SortText(group_by, song, options_active_.sort_skip_articles_for_artists, options_active_.sort_skip_articles_for_albums, options_active_.use_sort_tags));
+     if (!divider_key.isEmpty()) {
+       if (!divider_nodes_.contains(divider_key)) {
+@@ -943,8 +969,46 @@ void CollectionModel::CreateSongItem(const Song &song, CollectionItem *parent) {
+ void CollectionModel::SetSongItemData(CollectionItem *item, const Song &song) const {
+ 
+   item->display_text = song.TitleWithCompilationArtist();
+-  item->sort_text = HasParentAlbumGroupBy(item->parent) ? SortTextForSong(song) : SortText(song.title());
++  item->sort_text = HasParentAlbumGroupBy(item->parent) ? SortTextForSong(song) : SortTextForNameInGroups(song.title(), false);
+   item->metadata = song;
++  item->sort_time = SortTimeForSong(song);
++
++}
++
++qint64 CollectionModel::SortTimeForSong(const Song &song) const {
++
++  switch (options_active_.sort_by) {
++    case SortBy::DateAdded:
++      return std::max({song.ctime(), song.mtime(), 0LL});
++    case SortBy::LastPlayed:
++      return std::max(song.lastplayed(), 0LL);
++    case SortBy::Name:
++      break;
++  }
++
++  return 0;
++
++}
++
++void CollectionModel::UpdateSortTimes(const QSet<CollectionItem*> &containers) {
++
++  if (options_active_.sort_by == SortBy::Name) return;
++
++  for (CollectionItem *container : containers) {
++    for (CollectionItem *item = container; item && item != root_; item = item->parent) {
++      qint64 sort_time = 0;
++      for (const CollectionItem *child : std::as_const(item->children)) {
++        sort_time = std::max(sort_time, child->sort_time);
++      }
++      if (sort_time == item->sort_time) break;
++      item->sort_time = sort_time;
++      if (!bulk_mode_) {
++        // Makes the filter model move the item to its new position.
++        const QModelIndex idx = ItemToIndex(item);
++        if (idx.isValid()) Q_EMIT dataChanged(idx, idx);
++      }
++    }
++  }
+ 
+ }
+ 
+@@ -1260,21 +1324,21 @@ QString CollectionModel::SortText(const GroupBy group_by, const Song &song, cons
+ 
+   switch (group_by) {
+     case GroupBy::AlbumArtist:
+-      return SortTextForName(use_sort_tags ? song.effective_albumartistsort() : song.effective_albumartist(), sort_skip_articles_for_artists);
++      return SortTextForNameInGroups(use_sort_tags ? song.effective_albumartistsort() : song.effective_albumartist(), sort_skip_articles_for_artists);
+     case GroupBy::Artist:
+-      return SortTextForName(use_sort_tags ? song.effective_artistsort() : song.artist(), sort_skip_articles_for_artists);
++      return SortTextForNameInGroups(use_sort_tags ? song.effective_artistsort() : song.artist(), sort_skip_articles_for_artists);
+     case GroupBy::Album:
+-      return SortTextForName(use_sort_tags ? song.effective_albumsort() : song.album(), sort_skip_articles_for_albums);
++      return SortTextForNameInGroups(use_sort_tags ? song.effective_albumsort() : song.album(), sort_skip_articles_for_albums);
+     case GroupBy::AlbumDisc:
+-      return SortTextForName(use_sort_tags ? song.effective_albumsort() : song.album(), sort_skip_articles_for_albums) + SortTextForNumber(std::max(0, song.disc()));
++      return SortTextForNameInGroups(use_sort_tags ? song.effective_albumsort() : song.album(), sort_skip_articles_for_albums) + SortTextForNumber(std::max(0, song.disc()));
+     case GroupBy::YearAlbum:
+-      return SortTextForYear(song.year()) + song.grouping() + SortTextForName(use_sort_tags ? song.effective_albumsort() : song.album(), sort_skip_articles_for_albums);
++      return SortTextForYear(song.year()) + song.grouping() + SortTextForNameInGroups(use_sort_tags ? song.effective_albumsort() : song.album(), sort_skip_articles_for_albums);
+     case GroupBy::YearAlbumDisc:
+-      return SortTextForYear(song.year()) + SortTextForName(use_sort_tags ? song.effective_albumsort() : song.album(), sort_skip_articles_for_albums) + SortTextForNumber(std::max(0, song.disc()));
++      return SortTextForYear(song.year()) + SortTextForNameInGroups(use_sort_tags ? song.effective_albumsort() : song.album(), sort_skip_articles_for_albums) + SortTextForNumber(std::max(0, song.disc()));
+     case GroupBy::OriginalYearAlbum:
+-      return SortTextForYear(song.effective_originalyear()) + song.grouping() + SortTextForName(use_sort_tags ? song.effective_albumsort() : song.album(), sort_skip_articles_for_albums);
++      return SortTextForYear(song.effective_originalyear()) + song.grouping() + SortTextForNameInGroups(use_sort_tags ? song.effective_albumsort() : song.album(), sort_skip_articles_for_albums);
+     case GroupBy::OriginalYearAlbumDisc:
+-      return SortTextForYear(song.effective_originalyear()) + SortTextForName(use_sort_tags ? song.effective_albumsort() : song.album(), sort_skip_articles_for_albums) + SortTextForNumber(std::max(0, song.disc()));
++      return SortTextForYear(song.effective_originalyear()) + SortTextForNameInGroups(use_sort_tags ? song.effective_albumsort() : song.album(), sort_skip_articles_for_albums) + SortTextForNumber(std::max(0, song.disc()));
+     case GroupBy::Disc:
+       return SortTextForNumber(std::max(0, song.disc()));
+     case GroupBy::Year:
+@@ -1282,13 +1346,13 @@ QString CollectionModel::SortText(const GroupBy group_by, const Song &song, cons
+     case GroupBy::OriginalYear:
+       return SortTextForYear(song.effective_originalyear()) + QLatin1Char(' ');
+     case GroupBy::Genre:
+-      return SortText(song.genre());
++      return SortTextForNameInGroups(song.genre(), false);
+     case GroupBy::Composer:
+-      return SortTextForName(use_sort_tags ? song.effective_composersort() : song.composer(), sort_skip_articles_for_artists);
++      return SortTextForNameInGroups(use_sort_tags ? song.effective_composersort() : song.composer(), sort_skip_articles_for_artists);
+     case GroupBy::Performer:
+-      return SortTextForName(use_sort_tags ? song.effective_performersort() : song.performer(), sort_skip_articles_for_artists);
++      return SortTextForNameInGroups(use_sort_tags ? song.effective_performersort() : song.performer(), sort_skip_articles_for_artists);
+     case GroupBy::Grouping:
+-      return SortText(song.grouping());
++      return SortTextForNameInGroups(song.grouping(), false);
+     case GroupBy::FileType:
+       return song.TextForFiletype();
+     case GroupBy::Format:
+@@ -1329,6 +1393,30 @@ QString CollectionModel::SortTextForName(const QString &name, const bool sort_sk
+ 
+ }
+ 
++QString CollectionModel::SortTextForNameInGroups(const QString &name, const bool sort_skip_articles) {
++
++  // Puts names that don't start with A-Z before those that do.
++  // The first digit is the group: 0 = unknown, 1 = symbols, 2 = letters other than A-Z (accented and foreign), 3 = numbers, 4 = A-Z.
++  // SortText() removes all symbols, so the group has to be decided from the original name.
++
++  const QString sort_text = SortTextForName(name, sort_skip_articles);
++  const QString original_name = sort_skip_articles ? SkipArticles(name.trimmed().toLower()) : name.trimmed();
++  if (original_name.isEmpty()) return QLatin1Char('0') + sort_text;
++
++  const QChar first = original_name[0];
++  char32_t c = first.unicode();
++  if (first.isHighSurrogate() && original_name.length() > 1) c = QChar::surrogateToUcs4(first, original_name[1]);
++
++  if ((c >= U'a' && c <= U'z') || (c >= U'A' && c <= U'Z')) return QLatin1Char('4') + sort_text;
++  if (QChar::isDigit(c)) return QLatin1Char('3') + sort_text;
++  if (QChar::isLetter(c)) return QLatin1Char('2') + sort_text;
++
++  // Symbols: ! first, then @, then the rest in character code order.
++  const uint symbol_order = c == U'!' ? 0 : c == U'@' ? 1 : static_cast<uint>(c) + 2;
++  return QLatin1Char('1') + QStringLiteral("%1").arg(symbol_order, 7, 10, QLatin1Char('0')) + sort_text;
++
++}
++
+ QString CollectionModel::SortTextForNumber(const int number) {
+   return QStringLiteral("%1").arg(number, 4, 10, QLatin1Char('0'));
+ }
+@@ -1499,8 +1587,12 @@ QString CollectionModel::DividerKey(const GroupBy group_by, const Song &song, co
+     case GroupBy::Composer:
+     case GroupBy::Performer:
+     case GroupBy::Grouping:
+-    case GroupBy::Disc:
+     case GroupBy::Genre:
++      // See SortTextForNameInGroups()
++      if (sort_text[0] == u'0') return QString();
++      if (sort_text[0] == u'4') return sort_text.left(2);
++      return sort_text.left(1);
++    case GroupBy::Disc:
+     case GroupBy::Format:
+     case GroupBy::FileType: {
+       QChar c = sort_text[0];
+@@ -1549,9 +1641,14 @@ QString CollectionModel::DividerDisplayText(const GroupBy group_by, const QStrin
+     case GroupBy::AlbumDisc:
+     case GroupBy::Composer:
+     case GroupBy::Performer:
+-    case GroupBy::Disc:
+     case GroupBy::Grouping:
+     case GroupBy::Genre:
++      if (key == "1"_L1) return tr("Symbols");
++      if (key == "2"_L1) return tr("Other letters");
++      if (key == "3"_L1) return u"0-9"_s;
++      return key.mid(1).toUpper();
++
++    case GroupBy::Disc:
+     case GroupBy::FileType:
+     case GroupBy::Format:
+       if (key == "0"_L1) return u"0-9"_s;
+@@ -1586,8 +1683,25 @@ QString CollectionModel::DividerDisplayText(const GroupBy group_by, const QStrin
+ 
+ }
+ 
++int CollectionModel::CompareItemsByTime(const CollectionItem *a, const CollectionItem *b) const {
++
++  if (options_active_.sort_by == SortBy::Name) return 0;
++  if (a->type != b->type || (a->type != CollectionItem::Type::Container && a->type != CollectionItem::Type::Song)) return 0;
++
++  // Keep the songs of an album in track order.
++  if (a->type == CollectionItem::Type::Song && HasParentAlbumGroupBy(a->parent)) return 0;
++
++  if (a->sort_time == b->sort_time) return 0;
++
++  return a->sort_time > b->sort_time ? -1 : 1;
++
++}
++
+ bool CollectionModel::CompareItems(CollectionItem *a, CollectionItem *b) const {
+ 
++  const int time_order = CompareItemsByTime(a, b);
++  if (time_order != 0) return time_order < 0;
++
+   QVariant left = data(a, CollectionModel::Role_SortText);
+   QVariant right = data(b, CollectionModel::Role_SortText);
+ 
+diff --git a/src/collection/collectionmodel.h b/src/collection/collectionmodel.h
+index f44d08c..7c7c5b4 100644
+--- a/src/collection/collectionmodel.h
++++ b/src/collection/collectionmodel.h
+@@ -107,6 +107,14 @@ class CollectionModel : public SimpleTreeModel<CollectionItem> {
+   };
+   Q_ENUM(GroupBy)
+ 
++  // These values get saved in Settings - don't change them
++  enum class SortBy {
++    Name = 0,
++    DateAdded = 1,
++    LastPlayed = 2,
++  };
++  Q_ENUM(SortBy)
++
+   struct Grouping {
+     explicit Grouping(GroupBy f = GroupBy::None, GroupBy s = GroupBy::None, GroupBy t = GroupBy::None)
+         : first(f), second(s), third(t) {}
+@@ -131,7 +139,8 @@ class CollectionModel : public SimpleTreeModel<CollectionItem> {
+                 sort_skip_articles_for_artists(false),
+                 sort_skip_articles_for_albums(false),
+                 use_sort_tags(true),
+-                separate_albums_by_grouping(false) {}
++                separate_albums_by_grouping(false),
++                sort_by(SortBy::Name) {}
+ 
+     Grouping group_by;
+     bool show_dividers;
+@@ -141,6 +150,7 @@ class CollectionModel : public SimpleTreeModel<CollectionItem> {
+     bool sort_skip_articles_for_albums;
+     bool use_sort_tags;
+     bool separate_albums_by_grouping;
++    SortBy sort_by;
+     CollectionFilterOptions filter_options;
+   };
+ 
+@@ -163,6 +173,9 @@ class CollectionModel : public SimpleTreeModel<CollectionItem> {
+   const CollectionModel::Grouping GetGroupBy() const { return options_current_.group_by; }
+   void SetGroupBy(const CollectionModel::Grouping g, const std::optional<bool> separate_albums_by_grouping = std::optional<bool>());
+ 
++  SortBy GetSortBy() const { return options_current_.sort_by; }
++  void SetSortBy(const SortBy sort_by);
++
+   static bool IsArtistGroupBy(const GroupBy group_by) {
+     return group_by == CollectionModel::GroupBy::Artist || group_by == CollectionModel::GroupBy::AlbumArtist;
+   }
+@@ -188,6 +201,7 @@ class CollectionModel : public SimpleTreeModel<CollectionItem> {
+   static QString SortText(const GroupBy group_by, const Song &song, const bool sort_skip_articles_for_artists, const bool sort_skip_articles_for_albums, const bool use_sort_tags);
+   static QString SortText(QString text);
+   static QString SortTextForName(const QString &name, const bool sort_skip_articles);
++  static QString SortTextForNameInGroups(const QString &name, const bool sort_skip_articles);
+   static QString SortTextForNumber(const int number);
+   static QString SortTextForSong(const Song &song);
+   static QString SortTextForYear(const int year);
+@@ -205,6 +219,9 @@ class CollectionModel : public SimpleTreeModel<CollectionItem> {
+ 
+   bool CompareItems(CollectionItem *a, CollectionItem *b) const;
+ 
++  // Newest first when sorting by time. Returns 0 if the items can't be told apart by time and should be sorted by name.
++  int CompareItemsByTime(const CollectionItem *a, const CollectionItem *b) const;
++
+   bool HasParentAlbumGroupBy(CollectionItem *item) const;
+ 
+  Q_SIGNALS:
+@@ -260,6 +277,8 @@ class CollectionModel : public SimpleTreeModel<CollectionItem> {
+   CollectionItem *CreateContainerItem(const GroupBy group_by, const int container_level, const QString &container_key, const Song &song, CollectionItem *parent);
+   void CreateSongItem(const Song &song, CollectionItem *parent);
+   void SetSongItemData(CollectionItem *item, const Song &song) const;
++  qint64 SortTimeForSong(const Song &song) const;
++  void UpdateSortTimes(const QSet<CollectionItem*> &containers);
+   CollectionItem *CreateCompilationArtistNode(CollectionItem *parent);
+ 
+   void LoadSongsFromSqlAsync();
