@@ -1,0 +1,189 @@
+diff --git a/src/collection/collectionfoldertags.h b/src/collection/collectionfoldertags.h
+new file mode 100644
+index 0000000..142c324
+--- /dev/null
++++ b/src/collection/collectionfoldertags.h
+@@ -0,0 +1,104 @@
++/*
++ * Strawberry Music Player
++ *
++ * Strawberry is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ */
++
++#ifndef COLLECTIONFOLDERTAGS_H
++#define COLLECTIONFOLDERTAGS_H
++
++#include <QString>
++#include <QStringList>
++#include <QDir>
++#include <QRegularExpression>
++
++#include "core/song.h"
++
++// Fills in the artist, album, year, title and track of songs that have no tags, using the folder and file names:
++//
++//   Artist/2001 - Album title (WAV)/01. Song title.wav
++//
++// Only empty fields are filled in. The music files are never changed.
++
++namespace CollectionFolderTags {
++
++inline void FillEmptyTags(Song *song, const QString &file, const QString &collection_path = QString()) {
++
++  static const QRegularExpression regex_year_album(QStringLiteral("^\\s*(\\d{4})\\s*[-\\x{2013}\\x{2014}]\\s*(.+)$"));
++  static const QRegularExpression regex_quality(QStringLiteral("\\s*[\\(\\[]\\s*(?:flac|wav|wave|alac|aiff?|ape|mp3|aac|m4a|ogg|opus|wma|lossless|lossy|v[0-9]|vbr|cbr|(?:mp3\\s*)?(?:\\d{3}|\\d{2,4}\\s*(?:kbps|kbit/s|kb/s|k)))\\s*[\\)\\]]\\s*$"), QRegularExpression::CaseInsensitiveOption);
++  static const QRegularExpression regex_disc_folder(QStringLiteral("^\\s*(?:cd|disc|disk)\\s*[-_.#]?\\s*(\\d{1,2})\\b.*$"), QRegularExpression::CaseInsensitiveOption);
++  static const QRegularExpression regex_track_title(QStringLiteral("^\\s*(\\d{1,3})(?:\\s*(?:\\.(?!\\d)|_|\\))\\s*|\\s*-\\s+)(\\S.*)$|^\\s*(0\\d)\\s+(\\S.*)$"));
++
++  if (!song->artist().isEmpty() && !song->album().isEmpty() && !song->title().isEmpty()) return;
++
++  QStringList folders = QDir::cleanPath(QDir::fromNativeSeparators(file)).split(QLatin1Char('/'), Qt::SkipEmptyParts);
++  if (folders.isEmpty()) return;
++  QString title = folders.takeLast();
++  const qsizetype dot = title.lastIndexOf(QLatin1Char('.'));
++  if (dot > 0) title.truncate(dot);
++
++  // How many of the folders are below the folder that was added to the collection
++  qsizetype folders_below = 0;
++  if (!collection_path.isEmpty()) {
++    folders_below = folders.count() - QDir::cleanPath(QDir::fromNativeSeparators(collection_path)).split(QLatin1Char('/'), Qt::SkipEmptyParts).count();
++  }
++
++  int disc = -1;
++  if (folders.count() > 1) {
++    const QRegularExpressionMatch match = regex_disc_folder.match(folders.last());
++    if (match.hasMatch()) {
++      disc = match.captured(1).toInt();
++      folders.removeLast();
++      --folders_below;
++    }
++  }
++
++  QString artist;
++  QString album;
++  int year = -1;
++  const QRegularExpressionMatch match_album = folders.isEmpty() ? QRegularExpressionMatch() : regex_year_album.match(folders.last());
++  if (match_album.hasMatch()) {
++    year = match_album.captured(1).toInt();
++    album = match_album.captured(2);
++    if (folders.count() > 1) artist = folders.at(folders.count() - 2);
++  }
++  else if (folders_below >= 2) {
++    album = folders.last();
++    artist = folders.at(folders.count() - 2);
++  }
++  else if (folders_below == 1) {
++    artist = folders.last();
++  }
++  else {
++    return;  // Not in an artist folder, so there's nothing to go by.
++  }
++  artist = artist.trimmed();
++  album = album.remove(regex_quality).trimmed();
++
++  int track = -1;
++  const QRegularExpressionMatch match_title = regex_track_title.match(title);
++  if (match_title.hasMatch()) {
++    const bool first = !match_title.captured(2).isEmpty();
++    track = match_title.captured(first ? 1 : 3).toInt();
++    title = match_title.captured(first ? 2 : 4);
++  }
++  title = title.trimmed();
++
++  if (song->artist().isEmpty() && !artist.isEmpty()) song->set_artist(artist);
++  if (song->album().isEmpty() && !album.isEmpty()) song->set_album(album);
++  if (song->year() <= 0 && year > 0) song->set_year(year);
++  if (song->disc() <= 0 && disc > 0) song->set_disc(disc);
++  if (song->title().isEmpty() && !title.isEmpty()) {
++    song->set_title(title);
++    if (song->track() <= 0 && track > 0) song->set_track(track);
++  }
++
++}
++
++}  // namespace CollectionFolderTags
++
++#endif  // COLLECTIONFOLDERTAGS_H
+diff --git a/src/collection/collectionwatcher.cpp b/src/collection/collectionwatcher.cpp
+index 0214230..ea81439 100644
+--- a/src/collection/collectionwatcher.cpp
++++ b/src/collection/collectionwatcher.cpp
+@@ -56,6 +56,7 @@
+ #include "collectiondirectory.h"
+ #include "collectionbackend.h"
+ #include "collectionwatcher.h"
++#include "collectionfoldertags.h"
+ #include "playlistparsers/cueparser.h"
+ #include "constants/collectionsettings.h"
+ #include "engine/ebur128measures.h"
+@@ -847,7 +848,7 @@ void CollectionWatcher::ScanSubdirectory(const CollectionDirectory &dir, const Q
+       }
+       else {  // The song is on disk but not in the DB
+ 
+-        const SongList songs = ScanNewFile(file, path, fingerprint, new_cue, &cues_processed);
++        const SongList songs = ScanNewFile(file, path, fingerprint, new_cue, dir.path, &cues_processed);
+         if (songs.isEmpty()) {
+           files_on_disk.removeAll(file);
+           t->AddToProgress(1);
+@@ -985,6 +986,7 @@ bool CollectionWatcher::UpdateNonCueAssociatedSong(const QString &file,
+     song_on_disk.set_source(source_);
+     song_on_disk.set_directory_id(t->dir_id());
+     song_on_disk.set_id(matching_song.id());
++    CollectionFolderTags::FillEmptyTags(&song_on_disk, file, watched_dirs_.value(t->dir_id()).path);
+     PerformEBUR128Analysis(song_on_disk);
+     song_on_disk.set_fingerprint(fingerprint);
+     song_on_disk.set_art_automatic(art_automatic);
+@@ -996,7 +998,7 @@ bool CollectionWatcher::UpdateNonCueAssociatedSong(const QString &file,
+ 
+ }
+ 
+-SongList CollectionWatcher::ScanNewFile(const QString &file, const QString &path, const QString &fingerprint, const QString &matching_cue, QSet<QString> *cues_processed) const {
++SongList CollectionWatcher::ScanNewFile(const QString &file, const QString &path, const QString &fingerprint, const QString &matching_cue, const QString &watched_path, QSet<QString> *cues_processed) const {
+ 
+   SongList songs;
+ 
+@@ -1038,6 +1040,7 @@ SongList CollectionWatcher::ScanNewFile(const QString &file, const QString &path
+     const TagReaderResult result = tagreader_client_->ReadFileBlocking(file, &song);
+     if (result.success() && song.is_valid()) {
+       song.set_source(source_);
++      CollectionFolderTags::FillEmptyTags(&song, file, watched_path);
+       PerformEBUR128Analysis(song);
+       song.set_fingerprint(fingerprint);
+       songs << song;
+diff --git a/src/collection/collectionwatcher.h b/src/collection/collectionwatcher.h
+index e8496d9..c199c55 100644
+--- a/src/collection/collectionwatcher.h
++++ b/src/collection/collectionwatcher.h
+@@ -212,7 +212,7 @@ class CollectionWatcher : public QObject {
+   bool UpdateNonCueAssociatedSong(const QString &file, const QString &fingerprint, const SongList &matching_songs, const QUrl &art_automatic, const bool cue_deleted, ScanTransaction *t);
+   // Scans a single media file that's present on the disk but not yet in the collection.
+   // It may result in a multiple files added to the collection when the media file has many sections (like a CUE related media file).
+-  SongList ScanNewFile(const QString &file, const QString &path, const QString &fingerprint, const QString &matching_cue, QSet<QString> *cues_processed) const;
++  SongList ScanNewFile(const QString &file, const QString &path, const QString &fingerprint, const QString &matching_cue, const QString &watched_path, QSet<QString> *cues_processed) const;
+ 
+   static void AddChangedSong(const QString &file, const Song &matching_song, const Song &new_song, ScanTransaction *t);
+ 
+diff --git a/src/playlist/playlist.cpp b/src/playlist/playlist.cpp
+index 2c00003..15ee830 100644
+--- a/src/playlist/playlist.cpp
++++ b/src/playlist/playlist.cpp
+@@ -69,6 +69,7 @@
+ #include "tagreader/tagreaderclient.h"
+ #include "collection/collectionlibrary.h"
+ #include "collection/collectionbackend.h"
++#include "collection/collectionfoldertags.h"
+ #include "collection/collectionplaylistitem.h"
+ #include "covermanager/albumcoverloaderresult.h"
+ #include "queue/queue.h"
+@@ -546,6 +547,7 @@ void Playlist::ReloadItem(const QPersistentModelIndex &idx, PlaylistItemPtr item
+     Song new_metadata;
+     if (result.success()) {
+       new_metadata = song;
++      if (new_metadata.source() == Song::Source::Collection) CollectionFolderTags::FillEmptyTags(&new_metadata, filename);
+     }
+     else {
+       qLog(Error) << "Could not reload file" << filename << result.error_string();
